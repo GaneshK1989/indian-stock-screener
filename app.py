@@ -1,5 +1,6 @@
 import os
 import io
+import time
 import requests
 import numpy as np
 import pandas as pd
@@ -35,24 +36,6 @@ def get_nifty_index_symbols(index_type):
     if not filename:
         return FALLBACK_UNIVERSE
 
-    base_domain = "https://niftyindices.com"
-    folder_path = "IndexConstituent"
-    full_url = f"{base_domain}/{folder_path}/{filename}"
-
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Accept": "text/csv,text/plain,*/*",
-        "Referer": f"{base_domain}/",
-    }
-
-    try:
-        resp = requests.get(full_url, headers=headers, timeout=15)
-        if resp.status_code == 200 and "Symbol" in resp.text:
-            with open(filename, "w", encoding="utf-8") as f:
-                f.write(resp.text)
-    except Exception:
-        pass
-
     if os.path.exists(filename):
         try:
             df = pd.read_csv(filename)
@@ -64,6 +47,26 @@ def get_nifty_index_symbols(index_type):
                 return syms
         except Exception:
             pass
+
+    base_domain = "https://niftyindices.com"
+    full_url = f"{base_domain}/IndexConstituent/{filename}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept": "text/csv,text/plain,*/*",
+        "Referer": f"{base_domain}/",
+    }
+    try:
+        resp = requests.get(full_url, headers=headers, timeout=15)
+        if resp.status_code == 200 and "Symbol" in resp.text:
+            df = pd.read_csv(io.StringIO(resp.text))
+            df.columns = [c.strip() for c in df.columns]
+            if "Series" in df.columns:
+                df = df[df["Series"].str.strip() == "EQ"]
+            syms = df["Symbol"].dropna().str.strip().tolist()
+            if len(syms) >= 150:
+                return syms
+    except Exception:
+        pass
 
     return FALLBACK_UNIVERSE
 
@@ -83,10 +86,24 @@ def compute_macd(series):
 
 def fetch_fundamentals_single(item):
     ticker_ns = item["Ticker"]
+    time.sleep(0.25)
     try:
-        info = yf.Ticker(ticker_ns).info
-        mcap_raw = info.get("marketCap", 0)
-        mcap_cr = round(mcap_raw / 1e7, 2) if mcap_raw else 0.0
+        tk = yf.Ticker(ticker_ns)
+        mcap_raw = 0
+        try:
+            mcap_raw = getattr(tk.fast_info, "market_cap", 0) or 0
+        except Exception:
+            pass
+
+        info = {}
+        try:
+            info = tk.info or {}
+        except Exception:
+            pass
+
+        if not mcap_raw:
+            mcap_raw = info.get("marketCap", 0) or 0
+        mcap_cr = round(mcap_raw / 1e7, 2) if mcap_raw else None
 
         pe_ratio = info.get("trailingPE") or info.get("forwardPE")
         pe_ratio = round(float(pe_ratio), 2) if pe_ratio else None
@@ -120,7 +137,7 @@ def fetch_fundamentals_single(item):
     except Exception:
         item.update({
             "Sector": "N/A",
-            "Market Cap (Cr)": 0.0,
+            "Market Cap (Cr)": None,
             "P/E Ratio": None,
             "TTM Sales Growth (%)": None,
             "TTM Profit Growth (%)": None,
@@ -175,11 +192,11 @@ def scan_nifty_universe(symbols, lookback_days, min_drop_val, max_drop_val):
         except Exception:
             continue
 
-    progress.progress(0.5, text=f"Step 2/2: Fetching fundamentals for {len(candidates)} stocks matching drop {min_drop_val}%–{max_drop_val}%...")
+    progress.progress(0.5, text=f"Step 2/2: Fetching fundamentals for {len(candidates)} stocks...")
 
     enriched = []
     if candidates:
-        with ThreadPoolExecutor(max_workers=10) as executor:
+        with ThreadPoolExecutor(max_workers=3) as executor:
             futures = [executor.submit(fetch_fundamentals_single, c) for c in candidates]
             for i, fut in enumerate(as_completed(futures)):
                 enriched.append(fut.result())
@@ -199,7 +216,6 @@ def scan_nifty_universe(symbols, lookback_days, min_drop_val, max_drop_val):
     ]
     return df_out[[c for c in col_order if c in df_out.columns]]
 
-
 st.title("📊 Nifty 200 / 500 Stock Screener, Technicals & Forecast")
 st.caption("Official Nifty index constituents + public market data. Educational use only.")
 
@@ -218,7 +234,7 @@ with st.sidebar:
     lookback_days = st.slider("High Lookback Duration (Trading Days)", min_value=20, max_value=365, value=252)
     drop_range = st.slider("Drop from High Range (%)", min_value=0.0, max_value=90.0, value=(18.0, 65.0), step=1.0)
 
-    use_pe_filter = st.checkbox("Filter by P/E Ratio", value=True)
+    use_pe_filter = st.checkbox("Filter by P/E Ratio", value=False)
     pe_range = st.slider("P/E Ratio Range", min_value=0.0, max_value=150.0, value=(0.0, 50.0), step=1.0)
 
     st.divider()
@@ -258,7 +274,7 @@ if df_raw.empty:
     st.warning("No stocks matched the drop range criteria or market data could not be loaded.")
     st.stop()
 
-df_filtered = df_raw[df_raw["Market Cap (Cr)"] >= min_mcap].copy()
+df_filtered = df_raw[df_raw["Market Cap (Cr)"].isna() | (df_raw["Market Cap (Cr)"] >= min_mcap)].copy()
 
 if use_pe_filter:
     pe_min, pe_max = pe_range
@@ -323,7 +339,7 @@ if selected_ticker:
 
     c1, c2, c3, c4, c5, c6, c7, c8 = st.columns(8)
     c1.metric("Last Close", f"₹{row['Price (INR)']}")
-    c2.metric("Market Cap", f"₹{row['Market Cap (Cr)']:,.0f} Cr")
+    c2.metric("Market Cap", f"₹{row['Market Cap (Cr)']:,.0f} Cr" if pd.notna(row["Market Cap (Cr)"]) else "N/A")
     c3.metric("Drop from High", f"-{row['Drop from High (%)']}%")
     c4.metric("P/E Ratio", f"{row['P/E Ratio']}" if pd.notna(row["P/E Ratio"]) else "N/A")
     c5.metric("TTM Sales Gr.", f"{row['TTM Sales Growth (%)']}%" if pd.notna(row["TTM Sales Growth (%)"]) else "N/A")
